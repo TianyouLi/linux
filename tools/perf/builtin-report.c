@@ -52,6 +52,7 @@
 #include "ui/ui.h"
 #include "ui/progress.h"
 #include "util/block-info.h"
+#include "util/http-server.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -84,6 +85,8 @@ struct report {
 	bool			use_gtk;
 #endif
 	bool			use_stdio;
+	bool			use_http;
+	int			http_port;
 	bool			show_full_info;
 	bool			show_threads;
 	bool			inverted_callchain;
@@ -696,6 +699,9 @@ static int report__browse_hists(struct report *rep)
 		break;
 	case 2:
 		ret = report__gtk_browse_hists(rep, help);
+		break;
+	case 3:
+		ret = http_server_start(session, rep->nr_entries, rep->http_port);
 		break;
 	default:
 		ret = evlist__tty_browse_hists(evlist, rep, help);
@@ -1327,6 +1333,7 @@ int cmd_report(int argc, const char **argv)
 		.pretty_printing_style	 = "normal",
 		.socket_filter		 = -1,
 		.skip_empty		 = true,
+		.http_port		 = 8080,
 	};
 	char *sort_order_help = sort_help("sort by key(s):", SORT_MODE__NORMAL);
 	char *field_order_help = sort_help("output field(s):", SORT_MODE__NORMAL);
@@ -1365,6 +1372,10 @@ int cmd_report(int argc, const char **argv)
 #endif
 	OPT_BOOLEAN(0, "stdio", &report.use_stdio,
 		    "Use the stdio interface"),
+	OPT_BOOLEAN(0, "http-server", &report.use_http,
+		    "Start HTTP server to serve report"),
+	OPT_INTEGER(0, "http-port", &report.http_port,
+		    "HTTP server port (default: 8080)"),
 	OPT_BOOLEAN(0, "header", &report.header, "Show data header."),
 	OPT_BOOLEAN(0, "header-only", &report.header_only,
 		    "Show only data header."),
@@ -1703,25 +1714,29 @@ repeat:
 		perf_hpp_list.need_collapse = true;
 	}
 
-	if (report.use_stdio)
+	/* HTTP server mode takes priority */
+	if (report.use_http) {
+		use_browser = 3;
+	} else if (report.use_stdio) {
 		use_browser = 0;
 #ifdef HAVE_SLANG_SUPPORT
-	else if (report.use_tui)
+	} else if (report.use_tui) {
 		use_browser = 1;
 #endif
 #ifdef HAVE_GTK2_SUPPORT
-	else if (report.use_gtk)
+	} else if (report.use_gtk) {
 		use_browser = 2;
 #endif
+	}
 
-	/* Force tty output for header output and per-thread stat. */
-	if (report.header || report.header_only || report.show_threads)
+	/* Force tty output for header output and per-thread stat (except HTTP mode) */
+	if ((report.header || report.header_only || report.show_threads) && !report.use_http)
 		use_browser = 0;
 	if (report.header || report.header_only)
 		report.tool.show_feat_hdr = SHOW_FEAT_HEADER;
 	if (report.show_full_info)
 		report.tool.show_feat_hdr = SHOW_FEAT_HEADER_FULL_INFO;
-	if (report.stats_mode || report.tasks_mode)
+	if ((report.stats_mode || report.tasks_mode) && !report.use_http)
 		use_browser = 0;
 	if (report.stats_mode && report.tasks_mode) {
 		pr_err("Error: --tasks and --mmaps can't be used together with --stats\n");
@@ -1749,10 +1764,12 @@ repeat:
 #endif
 	}
 
-	if (strcmp(input_name, "-") != 0)
-		setup_browser(true);
-	else
+	if (strcmp(input_name, "-") != 0) {
+		if (!report.use_http)  /* Don't call setup_browser for HTTP mode */
+			setup_browser(true);
+	} else if (!report.use_http) {
 		use_browser = 0;
+	}
 
 	if (report.data_type && use_browser == 1) {
 		symbol_conf.annotate_data_member = true;
