@@ -174,6 +174,18 @@ static DEFINE_MUTEX(pcpu_alloc_mutex);	/* chunk create/destroy, [de]pop, map ext
 struct list_head *pcpu_chunk_lists __ro_after_init; /* chunk list slots */
 
 /*
+ * Per-CPU one-entry cache for percpu alloc/free recycling.
+ * Avoids global lock contention for rapid alloc-free-alloc patterns
+ * (e.g. mm_struct percpu counters during concurrent exec()).
+ */
+struct pcpu_cache_entry {
+	struct pcpu_chunk	*chunk;
+	int			off;
+	size_t			size;
+};
+static DEFINE_PER_CPU(struct pcpu_cache_entry, pcpu_cache);
+
+/*
  * The number of empty populated pages, protected by pcpu_lock.
  * The reserved chunk doesn't contribute to the count.
  */
@@ -1777,6 +1789,27 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
 	if (unlikely(!pcpu_memcg_pre_alloc_hook(size, gfp, &objcg)))
 		return NULL;
 
+	/*
+	 * Fast path: per-CPU cache.  Reuse a recently freed percpu block
+	 * of the same size without taking any locks.  The alloc-free-alloc
+	 * pattern (e.g. mm_struct percpu counters during exec()) hits this
+	 * cache almost every time after the first iteration.
+	 */
+	if (!is_atomic && !reserved) {
+		struct pcpu_cache_entry *ce;
+
+		preempt_disable();
+		ce = this_cpu_ptr(&pcpu_cache);
+		if (ce->chunk && ce->size == size) {
+			chunk = ce->chunk;
+			off = ce->off;
+			ce->chunk = NULL;
+			preempt_enable();
+			goto area_found_fast;
+		}
+		preempt_enable();
+	}
+
 	if (!is_atomic) {
 		/*
 		 * pcpu_balance_workfn() allocates memory under this mutex,
@@ -1888,6 +1921,7 @@ area_found:
 		mutex_unlock(&pcpu_alloc_mutex);
 	}
 
+area_found_fast:
 	/* clear the areas and return address relative to base address */
 	for_each_possible_cpu(cpu)
 		memset((void *)pcpu_chunk_addr(chunk, cpu, 0) + off, 0, size);
@@ -2245,6 +2279,31 @@ void free_percpu(void __percpu *ptr)
 	addr = __pcpu_ptr_to_addr(ptr);
 	chunk = pcpu_chunk_addr_search(addr);
 	off = addr - chunk->base_addr;
+
+	/*
+	 * Per-CPU cache: stash this block for fast reuse instead of
+	 * returning it to the global allocator.  Compute size from
+	 * the boundary map (safe -- our block's boundaries are stable).
+	 */
+	if (gfpflags_allow_blocking(GFP_KERNEL) && !chunk->isolated) {
+		int bit_off = off / PCPU_MIN_ALLOC_SIZE;
+		int end_bit = find_next_bit(chunk->bound_map,
+					    pcpu_chunk_map_bits(chunk),
+					    bit_off + 1);
+		int bits = end_bit - bit_off;
+		struct pcpu_cache_entry *ce;
+
+		preempt_disable();
+		ce = this_cpu_ptr(&pcpu_cache);
+		if (!ce->chunk) {
+			ce->chunk = chunk;
+			ce->off = off;
+			ce->size = bits * PCPU_MIN_ALLOC_SIZE;
+			preempt_enable();
+			return;
+		}
+		preempt_enable();
+	}
 
 	spin_lock_irqsave(&pcpu_lock, flags);
 	size = pcpu_free_area(chunk, off);
