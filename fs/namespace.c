@@ -1414,30 +1414,29 @@ static void delayed_mntput(struct work_struct *unused)
 }
 static DECLARE_DELAYED_WORK(delayed_mntput_work, delayed_mntput);
 
-static void noinline mntput_no_expire_slowpath(struct mount *mnt)
+/*
+ * The part of a put of a detached mount that needs mount_lock held for
+ * write: record the put and, if it was the last reference, mark the mount
+ * doomed and take it off its lists, collecting the dentries of its covers
+ * in @dentries.  Returns true if the caller must finish the put with
+ * mntput_finish() after dropping mount_lock and shrinking @dentries.
+ */
+static bool mntput_locked(struct mount *mnt, struct list_head *dentries)
 {
 	struct mnt_cover *cover;
 	struct hlist_node *n;
-	LIST_HEAD(list);
 	int count;
 
 	VFS_BUG_ON(mnt->mnt_ns);
-	lock_mount_hash();
 	mnt_dec_count(mnt);
 	count = mnt_get_count(mnt);
 	if (count != 0) {
 		WARN_ON(count < 0);
-		rcu_read_unlock();
-		unlock_mount_hash();
-		return;
+		return false;
 	}
-	if (unlikely(mnt->mnt.mnt_flags & MNT_DOOMED)) {
-		rcu_read_unlock();
-		unlock_mount_hash();
-		return;
-	}
+	if (unlikely(mnt->mnt.mnt_flags & MNT_DOOMED))
+		return false;
 	mnt->mnt.mnt_flags |= MNT_DOOMED;
-	rcu_read_unlock();
 
 	mnt_del_instance(mnt);
 	if (unlikely(!list_empty(&mnt->mnt_expire)))
@@ -1446,10 +1445,12 @@ static void noinline mntput_no_expire_slowpath(struct mount *mnt)
 	/* nothing stays attached to an unmounted mount */
 	VFS_WARN_ON_ONCE(!list_empty(&mnt->mnt_mounts));
 	hlist_for_each_entry_safe(cover, n, &mnt->mnt_covers, node)
-		drop_cover(cover, &list);
-	unlock_mount_hash();
-	shrink_dentry_list(&list);
+		drop_cover(cover, dentries);
+	return true;
+}
 
+static void mntput_finish(struct mount *mnt)
+{
 	if (likely(!(mnt->mnt.mnt_flags & MNT_INTERNAL))) {
 		struct task_struct *task = current;
 		if (likely(!(task->flags & PF_KTHREAD))) {
@@ -1462,6 +1463,70 @@ static void noinline mntput_no_expire_slowpath(struct mount *mnt)
 		return;
 	}
 	cleanup_mnt(mnt);
+}
+
+static void noinline mntput_no_expire_slowpath(struct mount *mnt)
+{
+	LIST_HEAD(list);
+	bool last;
+
+	lock_mount_hash();
+	last = mntput_locked(mnt, &list);
+	rcu_read_unlock();
+	unlock_mount_hash();
+	if (last) {
+		shrink_dentry_list(&list);
+		mntput_finish(mnt);
+	}
+}
+
+/*
+ * Prototype only: how many mounts mntput_umounted() puts in one mount_lock
+ * section; 1 gives one section per mount, as mntput() does.
+ */
+#define MNTPUT_BATCH_MAX 64
+static unsigned int mntput_batch __read_mostly = 8;
+module_param(mntput_batch, uint, 0644);
+
+/*
+ * Drop the references that umount_tree() left on the unmounted list, after
+ * the RCU grace period that follows their unhashing.  Every mount on the
+ * list is detached (->mnt_ns is NULL), so each put would take mount_lock;
+ * this takes it once for up to mntput_batch mounts.  Each mount still goes
+ * through mntput_locked() inside a write section that began with a bump of
+ * the sequence count, which is what pairs with __legitimize_mnt(); several
+ * mounts merely share a section.  The mounts whose last reference this was
+ * are finished after the section, as mntput_no_expire_slowpath() does.
+ */
+static void mntput_umounted(struct hlist_head *head)
+{
+	while (!hlist_empty(head)) {
+		unsigned int batch = clamp(READ_ONCE(mntput_batch), 1U,
+					   MNTPUT_BATCH_MAX);
+		HLIST_HEAD(last);
+		LIST_HEAD(list);
+		struct hlist_node *p;
+		struct mount *m;
+
+		lock_mount_hash();
+		hlist_for_each_entry_safe(m, p, head, mnt_umount) {
+			hlist_del(&m->mnt_umount);
+			/* as in mntput() */
+			if (unlikely(m->mnt_expiry_mark))
+				WRITE_ONCE(m->mnt_expiry_mark, 0);
+			/* off the unmounted list, ->mnt_umount is free again */
+			if (mntput_locked(m, &list))
+				hlist_add_head(&m->mnt_umount, &last);
+			if (!--batch)
+				break;
+		}
+		unlock_mount_hash();
+		shrink_dentry_list(&list);
+		hlist_for_each_entry_safe(m, p, &last, mnt_umount) {
+			hlist_del(&m->mnt_umount);
+			mntput_finish(m);
+		}
+	}
 }
 
 static void mntput_no_expire(struct mount *mnt)
@@ -1763,8 +1828,6 @@ static void free_mnt_ns(struct mnt_namespace *);
 static void namespace_unlock(void)
 {
 	struct hlist_head head;
-	struct hlist_node *p;
-	struct mount *m;
 	struct mnt_namespace *ns = emptied_ns;
 	LIST_HEAD(list);
 
@@ -1797,10 +1860,7 @@ static void namespace_unlock(void)
 
 	synchronize_rcu_expedited();
 
-	hlist_for_each_entry_safe(m, p, &head, mnt_umount) {
-		hlist_del(&m->mnt_umount);
-		mntput(&m->mnt);
-	}
+	mntput_umounted(&head);
 }
 
 static inline void namespace_lock(void)
