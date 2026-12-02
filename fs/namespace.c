@@ -1496,7 +1496,12 @@ module_param(mntput_batch, uint, 0644);
  * through mntput_locked() inside a write section that began with a bump of
  * the sequence count, which is what pairs with __legitimize_mnt(); several
  * mounts merely share a section.  The mounts whose last reference this was
- * are finished after the section, as mntput_no_expire_slowpath() does.
+ * are finished after the batch, as mntput_no_expire_slowpath() does; until
+ * then nobody can reach them: they are unhashed, off their lists, doomed.
+ *
+ * Between two mounts, the section ends if another CPU waits for mount_lock
+ * (a copier may wait inside namespace_sem), so that nobody queues behind a
+ * whole batch.  Each mount is done in full inside one section, as before.
  */
 static void mntput_umounted(struct hlist_head *head)
 {
@@ -1519,6 +1524,11 @@ static void mntput_umounted(struct hlist_head *head)
 				hlist_add_head(&m->mnt_umount, &last);
 			if (!--batch)
 				break;
+			/* end the write section, not only the spinlock */
+			if (spin_is_contended(&mount_lock.lock)) {
+				unlock_mount_hash();
+				lock_mount_hash();
+			}
 		}
 		unlock_mount_hash();
 		shrink_dentry_list(&list);
