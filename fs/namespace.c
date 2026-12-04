@@ -1252,7 +1252,11 @@ static void commit_tree(struct mount *mnt)
 	touch_mnt_namespace(n);
 }
 
-static void setup_mnt(struct mount *m, struct dentry *root)
+/*
+ * Set up a new mount for @root, but do not add it to its superblock's
+ * list of mounts yet: the caller does that under mount_lock.
+ */
+static void __setup_mnt(struct mount *m, struct dentry *root)
 {
 	struct super_block *s = root->d_sb;
 
@@ -1261,9 +1265,14 @@ static void setup_mnt(struct mount *m, struct dentry *root)
 	m->mnt.mnt_root = dget(root);
 	m->mnt_mountpoint = m->mnt.mnt_root;
 	m->mnt_parent = m;
+}
+
+static void setup_mnt(struct mount *m, struct dentry *root)
+{
+	__setup_mnt(m, root);
 
 	guard(mount_locked_reader)();
-	mnt_add_instance(m, s);
+	mnt_add_instance(m, root->d_sb);
 }
 
 /**
@@ -1344,8 +1353,13 @@ struct vfsmount *vfs_kern_mount(struct file_system_type *type,
 }
 EXPORT_SYMBOL_GPL(vfs_kern_mount);
 
-static struct mount *clone_mnt(struct mount *old, struct dentry *root,
-					int flag)
+/*
+ * Clone @old at @root, without adding the clone to its superblock's list
+ * of mounts: clone_mnt() does that for a single clone, copy_tree() for all
+ * of its clones at once.
+ */
+static struct mount *__clone_mnt(struct mount *old, struct dentry *root,
+				 int flag)
 {
 	struct mount *mnt;
 	int err;
@@ -1374,7 +1388,7 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 
 	mnt->mnt.mnt_idmap = mnt_idmap_get(mnt_idmap(&old->mnt));
 
-	setup_mnt(mnt, root);
+	__setup_mnt(mnt, root);
 
 	if (flag & CL_PRIVATE)	// we are done with it
 		return mnt;
@@ -1395,6 +1409,33 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 	mnt_free_id(mnt);
 	free_vfsmnt(mnt);
 	return ERR_PTR(err);
+}
+
+static struct mount *clone_mnt(struct mount *old, struct dentry *root,
+			       int flag)
+{
+	struct mount *mnt = __clone_mnt(old, root, flag);
+
+	if (!IS_ERR(mnt)) {
+		guard(mount_locked_reader)();
+		mnt_add_instance(mnt, mnt->mnt.mnt_sb);
+	}
+	return mnt;
+}
+
+/*
+ * Stick the clone @dst on the same expiry list as @src if that is on one
+ * (automounts only, so mount_lock is rarely taken here). Expiry lists
+ * already hold mounts that are not mounted yet (mnt_set_expiry() comes
+ * before an automount is attached) and mark_mounts_for_expiry() skips
+ * them, so the clone may join before publish_copy() mounts it.
+ */
+static void copy_expiry(struct mount *dst, struct mount *src)
+{
+	if (list_empty(&src->mnt_expire))
+		return;
+	guard(mount_writer)();
+	list_add(&dst->mnt_expire, &src->mnt_expire);
 }
 
 static void cleanup_mnt(struct mount *mnt)
@@ -2330,23 +2371,20 @@ static bool mnt_ns_loop(struct dentry *dentry)
 	return current->nsproxy->mnt_ns->ns.ns_id >= mnt_ns->ns.ns_id;
 }
 
-struct mount *copy_tree(struct mount *src_root, struct dentry *dentry,
-					int flag)
+/*
+ * Clone the rest of @src_root's tree into the copy rooted at @dst_root,
+ * below the dentry @dst_root was cloned at, privately: each clone is
+ * queued on @pending for publish_copy(). Returns 0, or a negative errno.
+ */
+static int make_copy(struct mount *dst_root, struct mount *src_root,
+		     int flag, struct list_head *pending)
 {
-	struct mount *res, *src_parent, *src_root_child, *src_mnt,
+	struct dentry *dentry = dst_root->mnt.mnt_root;
+	struct mount *src_parent, *src_root_child, *src_mnt,
 		*dst_parent, *dst_mnt;
 
-	if (!(flag & CL_COPY_UNBINDABLE) && IS_MNT_UNBINDABLE(src_root))
-		return ERR_PTR(-EINVAL);
-
-	if (!(flag & CL_COPY_MNT_NS_FILE) && is_mnt_ns_file(dentry))
-		return ERR_PTR(-EINVAL);
-
-	res = dst_mnt = clone_mnt(src_root, dentry, flag);
-	if (IS_ERR(dst_mnt))
-		return dst_mnt;
-
 	src_parent = src_root;
+	dst_mnt = dst_root;
 
 	list_for_each_entry(src_root_child, &src_root->mnt_mounts, mnt_child) {
 		if (!is_subdir(src_root_child->mnt_mountpoint, dentry))
@@ -2358,8 +2396,7 @@ struct mount *copy_tree(struct mount *src_root, struct dentry *dentry,
 			    IS_MNT_UNBINDABLE(src_mnt)) {
 				if (src_mnt->mnt.mnt_flags & MNT_LOCKED) {
 					/* Both unbindable and locked. */
-					dst_mnt = ERR_PTR(-EPERM);
-					goto out;
+					return -EPERM;
 				} else {
 					src_mnt = skip_mnt_tree(src_mnt);
 					continue;
@@ -2369,8 +2406,7 @@ struct mount *copy_tree(struct mount *src_root, struct dentry *dentry,
 			    is_mnt_ns_file(src_mnt->mnt.mnt_root)) {
 				if (src_mnt->mnt.mnt_flags & MNT_LOCKED) {
 					/* Both a mount namespace file and locked. */
-					dst_mnt = ERR_PTR(-EPERM);
-					goto out;
+					return -EPERM;
 				}
 				src_mnt = skip_mnt_tree(src_mnt);
 				continue;
@@ -2382,32 +2418,112 @@ struct mount *copy_tree(struct mount *src_root, struct dentry *dentry,
 
 			src_parent = src_mnt;
 			dst_parent = dst_mnt;
-			dst_mnt = clone_mnt(src_mnt, src_mnt->mnt.mnt_root, flag);
+			dst_mnt = __clone_mnt(src_mnt, src_mnt->mnt.mnt_root, flag);
 			if (IS_ERR(dst_mnt))
-				goto out;
-			lock_mount_hash();
-			if (src_mnt->mnt.mnt_flags & MNT_LOCKED)
+				return PTR_ERR(dst_mnt);
+			/*
+			 * The clone is still private: no mount_lock needed.
+			 * do_reconfigure_mnt() may rewrite the original's
+			 * flags meanwhile, but never MNT_LOCKED.
+			 */
+			if (READ_ONCE(src_mnt->mnt.mnt_flags) & MNT_LOCKED)
 				dst_mnt->mnt.mnt_flags |= MNT_LOCKED;
-			if (unlikely(flag & CL_EXPIRE)) {
-				/* stick the duplicate mount on the same expiry
-				 * list as the original if that was on one */
-				if (!list_empty(&src_mnt->mnt_expire))
-					list_add(&dst_mnt->mnt_expire,
-						 &src_mnt->mnt_expire);
-			}
-			attach_mnt(dst_mnt, dst_parent, src_parent->mnt_mp);
-			unlock_mount_hash();
+			/*
+			 * Where publish_copy() attaches it; mnt_parent also
+			 * lets this walk climb back up the copy.
+			 */
+			dst_mnt->mnt_parent = dst_parent;
+			dst_mnt->mnt_mp = src_mnt->mnt_mp;
+			list_add_tail(&dst_mnt->mnt_child, pending);
+			if (unlikely(flag & CL_EXPIRE))
+				copy_expiry(dst_mnt, src_mnt);
 		}
 	}
-	return res;
+	return 0;
+}
 
-out:
-	if (res) {
-		lock_mount_hash();
-		umount_tree(res, UMOUNT_SYNC);
-		unlock_mount_hash();
+/*
+ * Make the clones of copy_tree() part of the world in one mount_lock
+ * section: add each to its superblock's list of mounts and attach it to
+ * its parent in the copy. Before this, the copy is reachable only from
+ * copy_tree(): its clones are in no namespace and on no list where a
+ * lockless reader or another mount_lock holder would use them.
+ *
+ * @pending holds the clones other than @root, linked through mnt_child in
+ * the order they were cloned (each after its parent), with mnt_parent and
+ * mnt_mp already pointing to where they belong.
+ *
+ * If make_copy() failed (@err is a negative errno), what was cloned is
+ * published all the same, as umount_tree() takes apart only a published
+ * tree, and then taken apart in the same section; ERR_PTR(@err) is
+ * returned. Otherwise @root is returned.
+ *
+ * mount_lock must be held for write.
+ */
+static struct mount *publish_copy(struct mount *root,
+				  struct list_head *pending, int err)
+{
+	struct mount *m, *n;
+
+	mnt_add_instance(root, root->mnt.mnt_sb);
+	list_for_each_entry_safe(m, n, pending, mnt_child) {
+		list_del_init(&m->mnt_child);
+		mnt_add_instance(m, m->mnt.mnt_sb);
+		attach_mnt(m, m->mnt_parent, m->mnt_mp);
 	}
-	return dst_mnt;
+	if (err) {
+		umount_tree(root, UMOUNT_SYNC);
+		return ERR_PTR(err);
+	}
+	return root;
+}
+
+struct mount *copy_tree(struct mount *src_root, struct dentry *dentry,
+			int flag)
+{
+	struct mount *dst_root;
+	LIST_HEAD(pending);
+	int err;
+
+	/*
+	 * Until publish_copy(), others can reach the clones only through the
+	 * peer groups of the originals, which are protected by namespace_sem
+	 * (held here for write; Documentation/filesystems/sharedsubtree.rst),
+	 * and, for automounts, through an expiry list, whose walker skips
+	 * mounts that are not mounted.
+	 */
+	lockdep_assert_held_write(&namespace_sem);
+
+	if (!(flag & CL_COPY_UNBINDABLE) && IS_MNT_UNBINDABLE(src_root))
+		return ERR_PTR(-EINVAL);
+
+	if (!(flag & CL_COPY_MNT_NS_FILE) && is_mnt_ns_file(dentry))
+		return ERR_PTR(-EINVAL);
+
+	/*
+	 * Clone the whole tree first, then publish it in one mount_lock
+	 * section (publish_copy()), instead of taking mount_lock twice per
+	 * mount while namespace_sem is held: once to add the clone to its
+	 * superblock's list, once to attach it.
+	 */
+	dst_root = __clone_mnt(src_root, dentry, flag);
+	if (IS_ERR(dst_root))
+		return dst_root;
+
+	err = make_copy(dst_root, src_root, flag, &pending);
+
+	/*
+	 * A copy of a single mount (when one mount propagates, say) has
+	 * nothing to attach: take mount_lock as clone_mnt() does.
+	 */
+	if (list_empty(&pending) && !err) {
+		guard(mount_locked_reader)();
+		mnt_add_instance(dst_root, dst_root->mnt.mnt_sb);
+		return dst_root;
+	}
+
+	guard(mount_writer)();
+	return publish_copy(dst_root, &pending, err);
 }
 
 static inline bool extend_array(struct path **res, struct path **to_free,
